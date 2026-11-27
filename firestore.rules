@@ -1,0 +1,412 @@
+// FeelTok Firestore security rules. This file is the source of truth:
+// after every change, paste the WHOLE file into Firebase console → Firestore Database → Rules → Publish.
+//
+// Lists kept in sync with the app:
+//   Hi Six post types (src/constants/postTypes.js): love, gratitude, apology, appreciation, mindfulness, thank_you
+//   Emotions (src/constants/emotions.js):           happy, sad, angry, love, surprised, funny
+//
+// Anything not matched below is denied, and nothing can be read or written while logged out.
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Admins (role "admin", set by hand in the Firebase console) moderate: block/unblock users and
+    // delete any post or comment. Nobody can make themselves an admin.
+    function isAdmin() {
+      return isSignedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Blocked users can't post, comment, react or add friends (the app also logs them out).
+    function isNotBlocked() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.blocked == false;
+    }
+
+    // Invite codes: 6 characters, no look-alikes (no O/0, I/1). Keep in sync with src/utils/validators.js.
+    function isValidInviteCode(code) {
+      return code.matches('^[A-HJ-NP-Z2-9]{6}$');
+    }
+
+    // The 6 emotions (moods). Keep in sync with src/constants/emotions.js.
+    function isValidMood(mood) {
+      return mood == null || mood in ['happy', 'sad', 'angry', 'love', 'surprised', 'funny'];
+    }
+
+    // ---------- Reaction helpers (Task 11) ----------
+    // Where MY reaction on a post lives, and its emotion before and after this write (null = none).
+    function myReactionPath(postId) {
+      return /databases/$(database)/documents/posts/$(postId)/reactions/$(request.auth.uid);
+    }
+    function myEmotionBefore(postId) {
+      return exists(myReactionPath(postId)) ? get(myReactionPath(postId)).data.emotion : null;
+    }
+    function myEmotionAfter(postId) {
+      return existsAfter(myReactionPath(postId)) ? getAfter(myReactionPath(postId)).data.emotion : null;
+    }
+
+    // One emotion's count changes by exactly: -1 if it was my old reaction, +1 if it is my new one.
+    function hasCorrectCount(oldCounts, newCounts, before, after, emotion) {
+      return newCounts[emotion] == oldCounts[emotion] - (before == emotion ? 1 : 0) + (after == emotion ? 1 : 0);
+    }
+
+    // A post's reactionCounts may only change to match MY reaction change in the same write,
+    // so nobody can fake counts or make them negative.
+    function isMatchingReactionCountChange(postId) {
+      let before = myEmotionBefore(postId);
+      let after = myEmotionAfter(postId);
+      let oldCounts = resource.data.reactionCounts;
+      let newCounts = request.resource.data.reactionCounts;
+      return before != after
+        && newCounts.keys().hasOnly(['happy', 'sad', 'angry', 'love', 'surprised', 'funny'])
+        && hasCorrectCount(oldCounts, newCounts, before, after, 'happy')
+        && hasCorrectCount(oldCounts, newCounts, before, after, 'sad')
+        && hasCorrectCount(oldCounts, newCounts, before, after, 'angry')
+        && hasCorrectCount(oldCounts, newCounts, before, after, 'love')
+        && hasCorrectCount(oldCounts, newCounts, before, after, 'surprised')
+        && hasCorrectCount(oldCounts, newCounts, before, after, 'funny');
+    }
+
+    // ADMIN deleting someone's account: a post's reactionCounts may only go down by exactly 1 in total
+    // (one emotion -1, the others unchanged), together with removing that person's reaction.
+    function isOneLessOrSame(oldCounts, newCounts, emotion) {
+      return newCounts[emotion] == oldCounts[emotion]
+        || (newCounts[emotion] == oldCounts[emotion] - 1 && newCounts[emotion] >= 0);
+    }
+    function isSingleReactionRemoval(oldCounts, newCounts) {
+      return newCounts.keys().hasOnly(['happy', 'sad', 'angry', 'love', 'surprised', 'funny'])
+        && isOneLessOrSame(oldCounts, newCounts, 'happy')
+        && isOneLessOrSame(oldCounts, newCounts, 'sad')
+        && isOneLessOrSame(oldCounts, newCounts, 'angry')
+        && isOneLessOrSame(oldCounts, newCounts, 'love')
+        && isOneLessOrSame(oldCounts, newCounts, 'surprised')
+        && isOneLessOrSame(oldCounts, newCounts, 'funny')
+        && newCounts.happy + newCounts.sad + newCounts.angry + newCounts.love + newCounts.surprised + newCounts.funny
+           == oldCounts.happy + oldCounts.sad + oldCounts.angry + oldCounts.love + oldCounts.surprised + oldCounts.funny - 1;
+    }
+
+    // My reaction document may only change together with the post's counts (in one transaction).
+    function isChangingPostCounts(postId) {
+      let postPath = /databases/$(database)/documents/posts/$(postId);
+      return getAfter(postPath).data.reactionCounts != get(postPath).data.reactionCounts;
+    }
+
+    // ---------- Deleting a post (Tasks 13 and 16) ----------
+    // True while the post's author (or an admin) deletes the post itself in this same batch. Only then
+    // may they also remove other people's reactions and comments on it (deletePost does it all together).
+    function isPostBeingDeletedByAuthor(postId) {
+      let postPath = /databases/$(database)/documents/posts/$(postId);
+      return exists(postPath)
+        && (get(postPath).data.authorId == request.auth.uid || isAdmin())
+        && !existsAfter(postPath);
+    }
+
+    // 3–20 characters: lowercase letters, numbers and underscore.
+    function isValidUsername(name) {
+      return name is string && name.matches('^[a-z0-9_]{3,20}$');
+    }
+
+    // ---------- users/{uid}: one profile per account ----------
+    match /users/{uid} {
+      allow read: if isSignedIn();
+
+      // Sign-up: only for yourself, only these fields, always a normal unblocked user,
+      // and only together with claiming the same username in usernames/ (same transaction).
+      // An account an admin deleted (deletedAccounts/{uid}) can never create a profile again.
+      allow create: if isOwner(uid)
+        && !exists(/databases/$(database)/documents/deletedAccounts/$(uid))
+        && request.resource.data.keys().hasOnly(['username', 'bio', 'mood', 'hasPhoto', 'role', 'blocked', 'createdAt'])
+        && isValidUsername(request.resource.data.username)
+        && request.resource.data.bio == ''
+        && request.resource.data.mood == null
+        && request.resource.data.hasPhoto == false
+        && request.resource.data.role == 'user'
+        && request.resource.data.blocked == false
+        && request.resource.data.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == uid;
+
+      // Editing my own profile, one of two ways (role and blocked can never be changed by the user):
+      // 1) bio, mood and hasPhoto. hasPhoto can only be true if the picture document exists.
+      // 2) username only: the new name must be claimed for me in usernames/ and the old one
+      //    released, in the same transaction.
+      allow update: if isOwner(uid) && (
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bio', 'mood', 'hasPhoto'])
+          && request.resource.data.bio is string
+          && request.resource.data.bio.size() <= 200
+          && isValidMood(request.resource.data.mood)
+          && request.resource.data.hasPhoto is bool
+          && (request.resource.data.hasPhoto == false
+              || existsAfter(/databases/$(database)/documents/profileImages/$(uid))))
+        ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['username'])
+          && isValidUsername(request.resource.data.username)
+          && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == uid
+          && !existsAfter(/databases/$(database)/documents/usernames/$(resource.data.username)))
+      );
+
+      // Deleting my own profile (account deletion), or an admin deleting another, non-admin user's account.
+      allow delete: if isOwner(uid)
+        || (isAdmin() && uid != request.auth.uid && resource.data.role != 'admin');
+
+      // Admins can block or unblock OTHER users: only the "blocked" field changes, never on themselves.
+      allow update: if isAdmin()
+        && uid != request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['blocked'])
+        && request.resource.data.blocked is bool;
+    }
+
+    // ---------- usernames/{username}: makes usernames unique ----------
+    // The document ID is the username. Creating one that already exists counts as an update,
+    // which is not allowed, so two people can never own the same username.
+    match /usernames/{username} {
+      allow read: if isSignedIn();
+
+      allow create: if isSignedIn()
+        && isValidUsername(username)
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == username;
+
+      // Releasing my username: when I change to a new name, or when my profile is deleted
+      // with my account. I can never release someone else's name.
+      // An admin can release it while deleting that user's account (their profile goes in the same batch).
+      allow delete: if (isSignedIn()
+        && resource.data.uid == request.auth.uid
+        && (!existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+            || getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username != username))
+        || (isAdmin() && !existsAfter(/databases/$(database)/documents/users/$(resource.data.uid)));
+    }
+
+    // ---------- profileImages/{uid}: one compressed profile picture per user ----------
+    // Stored as base64 text (about 300px, under ~300 KB), so it stays far below Firestore's 1 MiB limit.
+    match /profileImages/{uid} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(uid)
+        && request.resource.data.keys().hasOnly(['data'])
+        && request.resource.data.data is string
+        && request.resource.data.data.size() <= 420000;
+      allow delete: if isOwner(uid) || isAdmin();
+    }
+
+    // ---------- inviteCodes/{CODE}: single-use invite codes ----------
+    // The document ID is the code, so codes are unique.
+    match /inviteCodes/{code} {
+      // Anyone logged in can look up one code (to redeem it); lists only ever show your own codes.
+      allow get: if isSignedIn();
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() && isNotBlocked()
+        && isValidInviteCode(code)
+        && request.resource.data.keys().hasOnly(['ownerId', 'usedBy', 'createdAt'])
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.usedBy == null
+        && request.resource.data.createdAt == request.time;
+
+      // Redeeming: only an unused code, never your own, only "usedBy" changes (set to you),
+      // and only together with creating the friendship between you and the code's owner.
+      allow update: if isSignedIn() && isNotBlocked()
+        && resource.data.usedBy == null
+        && resource.data.ownerId != request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedBy'])
+        && request.resource.data.usedBy == request.auth.uid
+        && (existsAfter(/databases/$(database)/documents/friendships/$(request.auth.uid + '_' + resource.data.ownerId))
+            || existsAfter(/databases/$(database)/documents/friendships/$(resource.data.ownerId + '_' + request.auth.uid)));
+
+      // Deleting my own codes (account deletion), or an admin deleting a user's account.
+      allow delete: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+    }
+
+    // ---------- friendships/{uidA_uidB}: two friends ----------
+    // The ID is both user IDs sorted and joined with "_", so two people can only be friends once.
+    match /friendships/{friendshipId} {
+      // Only the two friends can see a friendship. (resource == null lets the app check
+      // whether a friendship exists before creating it.)
+      allow read: if isSignedIn() && (resource == null || request.auth.uid in resource.data.members || isAdmin());
+
+      allow create: if isSignedIn() && isNotBlocked()
+        && request.resource.data.keys().hasOnly(['members', 'createdAt'])
+        && request.resource.data.members is list
+        && request.resource.data.members.size() == 2
+        && request.auth.uid in request.resource.data.members
+        && request.resource.data.members[0] < request.resource.data.members[1]
+        && friendshipId == request.resource.data.members[0] + '_' + request.resource.data.members[1]
+        && request.resource.data.createdAt == request.time;
+
+      // Either friend can end the friendship; an admin can remove it while deleting a user's account.
+      allow delete: if isSignedIn() && (request.auth.uid in resource.data.members || isAdmin());
+    }
+
+    // ---------- chats/{chatId}/messages/{messageId}: private one-to-one chats (Task 19) ----------
+    // The chatId is the friendship ID (both uids sorted, joined with "_"). There is no chats/{chatId}
+    // document. A chat is open only while that friendship exists and I'm in it: once either friend
+    // removes the other, neither can read or send. Admins get no extra access to chats.
+    function isChatFriend(chatId) {
+      let friendshipPath = /databases/$(database)/documents/friendships/$(chatId);
+      return isSignedIn() && exists(friendshipPath) && request.auth.uid in get(friendshipPath).data.members;
+    }
+
+    match /chats/{chatId}/messages/{messageId} {
+      allow read: if isChatFriend(chatId);
+
+      // Sending: only as myself, not blocked, exactly these 3 fields, text 1–500 characters and not
+      // only spaces, and the server's time (not the phone's).
+      allow create: if isChatFriend(chatId) && isNotBlocked()
+        && request.resource.data.keys().hasAll(['senderId', 'text', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['senderId', 'text', 'createdAt'])
+        && request.resource.data.senderId == request.auth.uid
+        && request.resource.data.text is string
+        && request.resource.data.text.trim().size() >= 1
+        && request.resource.data.text.size() <= 500
+        && request.resource.data.createdAt == request.time;
+
+      // Messages can never be edited (no update rule). Either of the two people in the chat (their uids
+      // are in the chatId) may delete its messages: the app only does this when the friendship ends or
+      // an account is deleted, never one message at a time.
+      allow delete: if isSignedIn() && request.auth.uid in chatId.split('_');
+    }
+
+    // ---------- posts/{postId}: text posts ----------
+    match /posts/{postId} {
+      // MVP: any logged-in user may read posts; the app only ever asks for friends' posts
+      // (and your own). This is a known limitation, written down in documentation.md.
+      allow read: if isSignedIn();
+
+      // Creating a post: only as yourself (with your real username), not blocked, only these fields,
+      // text 1–800 characters, a Hi Six post type, a valid mood or none, and counters starting at 0.
+      allow create: if isSignedIn() && isNotBlocked()
+        && request.resource.data.keys().hasOnly(['authorId', 'authorUsername', 'text', 'postType', 'mood',
+                                                  'reactionCounts', 'commentCount', 'createdAt'])
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.authorUsername
+             == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.username
+        && request.resource.data.text is string
+        && request.resource.data.text.size() >= 1
+        && request.resource.data.text.size() <= 800
+        && request.resource.data.postType in ['love', 'gratitude', 'apology', 'appreciation', 'mindfulness', 'thank_you']
+        && isValidMood(request.resource.data.mood)
+        && request.resource.data.reactionCounts
+             == {'happy': 0, 'sad': 0, 'angry': 0, 'love': 0, 'surprised': 0, 'funny': 0}
+        && request.resource.data.commentCount == 0
+        && request.resource.data.createdAt == request.time;
+
+      // Posts can never be edited. The ONLY change an author may make to their own post is
+      // authorUsername, after changing their username (it must match their profile).
+      allow update: if isSignedIn()
+        && resource.data.authorId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['authorUsername'])
+        && request.resource.data.authorUsername
+             == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.username;
+
+      // Authors can delete their own posts, and admins any post (always through deletePost).
+      allow delete: if isSignedIn() && (resource.data.authorId == request.auth.uid || isAdmin());
+
+      // Reacting: anyone logged in may change ONLY reactionCounts, and only to match their own reaction
+      // change in the same write (see isMatchingReactionCountChange).
+      allow update: if isSignedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactionCounts'])
+        && isMatchingReactionCountChange(postId);
+
+      // Admin deleting a user's account: their reaction is removed and the counts go down by exactly 1.
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactionCounts'])
+        && isSingleReactionRemoval(resource.data.reactionCounts, request.resource.data.reactionCounts);
+
+      // ---------- posts/{postId}/reactions/{userId}: one reaction per user per post ----------
+      match /reactions/{userId} {
+        allow read: if isSignedIn();
+
+        // Adding or switching MY reaction: one of the 6 emotions, not blocked, together with the counts.
+        allow create, update: if isOwner(userId) && isNotBlocked()
+          && request.resource.data.keys().hasOnly(['emotion', 'userId'])
+          && request.resource.data.userId == userId
+          && request.resource.data.emotion != null
+          && isValidMood(request.resource.data.emotion)
+          && isChangingPostCounts(postId);
+
+        // Removing MY reaction, together with the counts; or the post's author deleting the whole post.
+        // If the post is already gone, I can still remove my leftover reaction (account deletion).
+        allow delete: if (isSignedIn() && isPostBeingDeletedByAuthor(postId))
+          || (isOwner(userId) && !exists(/databases/$(database)/documents/posts/$(postId)))
+          || (isOwner(userId) && isChangingPostCounts(postId))
+          || (isAdmin() && (!exists(/databases/$(database)/documents/posts/$(postId)) || isChangingPostCounts(postId)));
+      }
+
+      // Commenting: anyone logged in may change ONLY commentCount, by exactly +1 (not blocked) or -1
+      // (never below 0). The comment rules below make every comment add/delete change it in the same batch.
+      allow update: if isSignedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['commentCount'])
+        && ((request.resource.data.commentCount == resource.data.commentCount + 1 && isNotBlocked())
+            || (request.resource.data.commentCount == resource.data.commentCount - 1
+                && request.resource.data.commentCount >= 0));
+
+      // ---------- posts/{postId}/comments/{commentId}: one level of comments, never edited ----------
+      match /comments/{commentId} {
+        allow read: if isSignedIn();
+
+        // Commenting as myself (with my real username), not blocked, 1–300 characters,
+        // and only together with adding 1 to the post's commentCount.
+        allow create: if isSignedIn() && isNotBlocked()
+          && request.resource.data.keys().hasOnly(['authorId', 'authorUsername', 'text', 'createdAt'])
+          && request.resource.data.authorId == request.auth.uid
+          && request.resource.data.authorUsername
+               == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.username
+          && request.resource.data.text is string
+          && request.resource.data.text.size() >= 1
+          && request.resource.data.text.size() <= 300
+          && request.resource.data.createdAt == request.time
+          && getAfter(/databases/$(database)/documents/posts/$(postId)).data.commentCount
+               == get(/databases/$(database)/documents/posts/$(postId)).data.commentCount + 1;
+
+        // Comments can never be edited. The ONLY change is authorUsername, by the author, after
+        // changing their username (it must match their profile).
+        allow update: if isSignedIn()
+          && resource.data.authorId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['authorUsername'])
+          && request.resource.data.authorUsername
+               == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.username;
+
+        // Deleting: the comment's OWN author or an admin, together with taking 1 off the post's
+        // commentCount. The post's author may remove other people's comments only while deleting the
+        // whole post. If the post is already gone, the comment can still be deleted.
+        allow delete: if isSignedIn() && (
+          isPostBeingDeletedByAuthor(postId)
+          ||
+          ((resource.data.authorId == request.auth.uid || isAdmin())
+            && (!exists(/databases/$(database)/documents/posts/$(postId))
+                || getAfter(/databases/$(database)/documents/posts/$(postId)).data.commentCount
+                     == get(/databases/$(database)/documents/posts/$(postId)).data.commentCount - 1))
+        );
+      }
+    }
+
+    // ---------- deletedAccounts/{uid}: record left when an admin deletes someone's account ----------
+    // Only the username and dates are kept, so the admin Users table can still list them as "Deleted".
+    // The app checks it when that person logs in, and logs them out with a message.
+    match /deletedAccounts/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create: if isAdmin()
+        && uid != request.auth.uid
+        && request.resource.data.keys().hasOnly(['username', 'joinedAt', 'deletedAt'])
+        && request.resource.data.deletedAt == request.time;
+    }
+
+    // Finding all of MY comments across posts (collection group query), used when I change my
+    // username or delete my account. Reading comments is allowed for anyone logged in anyway.
+    match /{path=**}/comments/{commentId} {
+      allow read: if isSignedIn();
+    }
+
+    // Finding all of MY reactions across posts (collection group query), used when I delete my account.
+    match /{path=**}/reactions/{userId} {
+      allow read: if isSignedIn();
+    }
+  }
+}

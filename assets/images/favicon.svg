@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Browser tab icon: simplified mark (no ruled lines) so it reads at 16–32px. -->
+  <rect width="64" height="64" rx="12" fill="#FAF6F0"/>
+  <path d="M6 16C16 12 25 12.5 32 18.5V53C25 48 16 47.5 6 51.5Z" fill="#FFFDF9" stroke="#2B2622" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M58 16C48 12 39 12.5 32 18.5V53C39 48 48 47.5 58 51.5Z" fill="#FFFDF9" stroke="#2B2622" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M45 43C45 43 36 37.5 36 31.7C36 28.9 38.1 27 40.6 27C42.5 27 44.1 28.2 45 29.9C45.9 28.2 47.5 27 49.4 27C51.9 27 54 28.9 54 31.7C54 37.5 45 43 45 43Z" fill="#B4482F"/>
+</svg>
