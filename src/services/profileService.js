@@ -15,7 +15,8 @@ import {
 import { db } from '../config/firebase';
 import { getMyComments } from './commentService';
 import { validateBio, validateUsername } from '../utils/validators';
-import { EMOTION_IDS } from '../constants/emotions';
+import { EMOTION_IDS, MOOD_HISTORY_DAYS } from '../constants/emotions';
+import { getRecentDays } from '../utils/formatTime';
 
 const BATCH_LIMIT = 450; // Firestore allows 500 writes per batch; stay safely below
 
@@ -117,9 +118,29 @@ export async function updateBio(uid, bio) {
 }
 
 // Saves my current mood: one of the 6 emotion ids, or null to clear it.
+// Choosing a mood also records it as today's mood in my mood history (the emotion index): a map of
+// day keys to moods ({ "2026-12-03": "happy" }) on my profile. If I change mood twice in a day, the
+// last one counts. Days older than the last 7 are dropped, so the map never holds more than 7 days.
+// Read and write happen in one transaction so two quick changes can't overwrite each other's history.
+// Clearing the mood leaves the history as it is.
 export async function updateMood(uid, mood) {
   if (mood !== null && !EMOTION_IDS.includes(mood)) throw new Error('Choose one of the six moods.');
-  await updateDoc(doc(db, 'users', uid), { mood });
+  const profileRef = doc(db, 'users', uid);
+  if (mood === null) {
+    await updateDoc(profileRef, { mood });
+    return;
+  }
+  const recentDayKeys = getRecentDays(MOOD_HISTORY_DAYS).map((day) => day.key);
+  await runTransaction(db, async (transaction) => {
+    const snapshot = await transaction.get(profileRef);
+    const oldHistory = snapshot.data()?.moodHistory || {};
+    const moodHistory = {};
+    recentDayKeys.forEach((dayKey) => {
+      if (EMOTION_IDS.includes(oldHistory[dayKey])) moodHistory[dayKey] = oldHistory[dayKey];
+    });
+    moodHistory[recentDayKeys[recentDayKeys.length - 1]] = mood;
+    transaction.update(profileRef, { mood, moodHistory });
+  });
 }
 
 // Saves a new profile picture (base64 text) and marks the profile as having a photo.

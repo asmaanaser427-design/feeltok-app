@@ -25,6 +25,7 @@ This document explains how our FeelTok MVP is built: how to run it, how its data
 **What makes our version different**
 - **The Hi Six.** Every post must be one of six emotional message types: **Love, Gratitude, Apology, Appreciation, Mindfulness, Thank you**. The type says *what kind of message* a post is.
 - **Moods.** Separately from the type, a post can carry the author's **mood** (one of happy, sad, angry, love, surprised, funny), and every profile shows a **current mood**.
+- **Emotion index.** The Profile tab shows a 7-day calendar of the user's moods (for example *Mon happy, Tue sad*), and admins see the same index on each user's page.
 - **Six emotion reactions** instead of a single "like", one per person per post.
 - **Friends only, by invite code.** There is no public feed and no search for strangers. People become friends by redeeming a **single-use 6-character invite code**. You only ever see your friends' posts and profiles.
 - **One-to-one chat** between friends, which disappears when the friendship ends.
@@ -165,7 +166,7 @@ Route files in `app/` stay thin: they never call Firestore directly.
 
 | Collection | Document ID | Fields | Written by |
 |---|---|---|---|
-| `users/{uid}` | The Firebase Auth uid | `username` (string, lowercase), `bio` (string, ≤200), `mood` (emotion id or `null`), `hasPhoto` (bool), `role` (`"user"` or `"admin"`), `blocked` (bool), `createdAt` (server timestamp) | `authService`, `profileService`, `adminService`, `accountService` |
+| `users/{uid}` | The Firebase Auth uid | `username` (string, lowercase), `bio` (string, ≤200), `mood` (emotion id or `null`), `moodHistory` (map: day key such as `"2026-12-03"` → emotion id, last 7 days only; missing until the first mood is chosen), `hasPhoto` (bool), `role` (`"user"` or `"admin"`), `blocked` (bool), `createdAt` (server timestamp) | `authService`, `profileService`, `adminService`, `accountService` |
 | `usernames/{username}` | The username itself | `uid` (string) | `authService`, `profileService` |
 | `profileImages/{uid}` | The owner's uid | `data` (string: base64 JPEG) | `profileService` |
 | `inviteCodes/{CODE}` | The 6-character code | `ownerId` (uid), `usedBy` (uid or `null`), `createdAt` | `friendService` |
@@ -191,6 +192,7 @@ Route files in `app/` stay thin: they never call Firestore directly.
 - **Chats.** The chat ID is the friendship ID, so two friends always share one chat. There is no parent `chats/{chatId}` document, only its `messages`.
 - **Profile pictures.** These are the only images. A picture is cropped square, resized to 300 px, saved as JPEG at decreasing quality (0.7 → 0.5 → 0.35) until it is **under about 300 KB**, and stored as base64 text in `profileImages/{uid}`. The rules cap the text at 420,000 characters, well under Firestore's 1 MiB document limit. Pictures live in their own collection so that loading a profile or a friend list never downloads them.
 - **Deleted accounts.** When an admin deletes someone, only `deletedAccounts/{uid}` (username and dates) is left, so the admin table can still show them as "Deleted".
+- **Mood history (emotion index).** Stored as the `moodHistory` map on the user's own profile document, not in a separate collection. One entry per day, keyed by the date in the phone's time zone (`"2026-12-03"`); if the mood changes several times in a day, the last one counts. Every save keeps only the last 7 days, so the map never grows past 7 entries. Because it sits on the profile, it loads with the profile (no extra reads) and is deleted with the profile when an account is deleted.
 
 ### 4.4 Copied (denormalised) fields and counters
 
@@ -213,12 +215,13 @@ Counters mean the feed never has to count documents, which saves reads.
 | `redeemInviteCode` (`friendService`) | Transaction | Check the code exists, is unused, isn't mine and we aren't friends → mark it used + create the friendship | A code can't be used twice |
 | `toggleReaction`, `removeReaction` (`reactionService`) | Transaction | My reaction document + the post's `reactionCounts` | Counts stay right when friends react at the same moment |
 | `addComment`, `deleteComment` (`commentService`) | Batch | The comment + `commentCount` ±1 | The count always matches |
+| `updateMood` (`profileService`) | Transaction | Read my profile → save `mood` + the trimmed 7-day `moodHistory` | Two quick mood changes can't overwrite each other's history |
 | `saveProfilePicture` (`profileService`) | Batch | `profileImages/{uid}` + `hasPhoto: true` | The flag and the picture never disagree |
 | `deletePost` (`postService`) | Batch (≤500 writes) | All reactions + all comments + the post | A post is never left half-deleted |
 | `deleteAccount`, `deleteUserAccountAsAdmin` (`accountService`) | Batches | Final batch: picture, username and profile (plus the `deletedAccounts` marker for admins) | The profile disappears in one step, after the content |
 | `deleteChatMessages` (`chatService`) | Batches of 450 | A chat's messages | Firestore allows 500 writes per batch |
 
-Single writes: `createPost`, `sendMessage`, `updateBio`, `updateMood`, `setUserBlocked`, the friendship delete in `removeFriend`.
+Single writes: `createPost`, `sendMessage`, `updateBio`, `updateMood` when clearing the mood, `setUserBlocked`, the friendship delete in `removeFriend`.
 
 ### 4.6 Live data vs one-time reads
 
@@ -278,7 +281,7 @@ These make changes appear without refreshing: a new post, a block, a removed fri
 - **Field validation.**
   - `keys().hasOnly([...])` allows no extra fields.
   - Types and lengths are checked (`text.size() <= 800`).
-  - Values come from fixed lists (`postType in [...]`, `isValidMood`).
+  - Values come from fixed lists (`postType in [...]`, `isValidMood`, and `isValidMoodHistory`, which checks the mood history has at most 7 days and every value is one of the 6 emotions).
   - Usernames and invite codes are checked with regular expressions.
   - Timestamps must equal `request.time`, so the server's time is always used.
 - **Change checks.** `diff(resource.data).affectedKeys().hasOnly([...])` limits which fields an update may touch. This is how posts and comments stay uneditable except for `authorUsername`.
@@ -295,7 +298,7 @@ These make changes appear without refreshing: a new post, a block, a removed fri
 |---|---|---|---|---|
 | Read any data | No | Yes, see rows below | Logged out by the app (see note) | Yes, except other people's chats |
 | Sign up (create own profile + username) | Via sign-up only | Own only, always `role: "user"`, `blocked: false` | – | – |
-| Edit own bio, mood, photo, username | No | Yes | Logged out by the app | Yes |
+| Edit own bio, mood (and mood history), photo, username | No | Yes | Logged out by the app | Yes |
 | Change own `role` or `blocked` | No | **Never** | **Never** | **Never** (made by hand in the console) |
 | Create a post | No | As themselves, valid fields only | **No** | Yes |
 | Edit a post or comment | No | **Never** (only `authorUsername` after a username change) | Never | **Never** |
@@ -361,13 +364,25 @@ It also disables buttons that would fail. These checks give fast, friendly error
 - If a logged-in user has no profile, `isAccountDeletedByAdmin` checks `deletedAccounts/{uid}`. If the marker exists, the user is logged out with "This account was deleted by the FeelTok team."
 
 ### 6.5 My profile (`app/(tabs)/profile.js`)
-**User sees:** a big circular picture, @username, bio, the current mood as a large chip, an **Edit profile** button, and their own posts.
+**User sees:** a big circular picture, @username, bio, the current mood as a large chip, an **Edit profile** button, the **Emotion index** (their moods over the last 7 days) and their own posts.
 
 **In the code:**
-- **Mood:** tapping the mood chip (`MoodBadge`) opens `MoodPicker`, and `updateMood` saves it (one of the 6, or `null`).
+- **Mood:** tapping the mood chip (`MoodBadge`) opens `MoodPicker`, and `updateMood` saves it (one of the 6, or `null`). Choosing a mood also records it as today's entry in `moodHistory` (see 6.5a); clearing the mood leaves the history as it is.
 - **Edit profile:** opens a `BottomSheet` with change photo and bio. `updateBio` trims the bio and checks it is at most 200 characters.
 - **Photo:** `pickSquareImage({ size: 300 })` (`imageHelper`) opens the picker, crops, resizes and compresses. `saveProfilePicture` writes `profileImages/{uid}` and `hasPhoto: true` in **one batch**. `rememberProfilePicture` puts it in the in-memory cache so every screen shows it straight away.
 - **My posts:** `useUserPosts` → `listenToUserPosts` (live, newest first, 20 per page).
+
+### 6.5a Emotion index: mood history for the last 7 days (`EmotionIndex`, `profileService`)
+**User sees:** under the profile header, a small calendar of the last 7 days, oldest first and ending with **Today**. Each day shows its weekday, the date, and the mood's emoji and label on that mood's tint (for example *Mon 1 Dec 😊 happy*). A day with no mood shows a dash and "no mood". A new user sees "No moods yet. Choose how you feel above, and today will fill in."
+
+**In the code:**
+- `updateMood` runs a **transaction**: it reads my profile, keeps only the entries for the last 7 days (`getRecentDays` in `utils/formatTime.js`), sets today's key (`getDateKey`) to the new mood, and saves `mood` and `moodHistory` together.
+- `EmotionIndex` (`src/components/EmotionIndex.js`) takes the `moodHistory` map and draws the 7 days. It reads nothing from Firestore itself: the profile is already live (`useCurrentUser`), so the index updates the moment the mood changes.
+- The number of days is `MOOD_HISTORY_DAYS` (7) in `constants/emotions.js`; the rules use the same limit.
+- Each day has a screen-reader label such as "Monday 1 Dec: happy". Days are 72 px wide and wrap onto two rows on narrow phones.
+- **Admins** see the same component on `/admin/users/[uid]`, read-only.
+
+**Rules:** the owner's profile update may now touch `moodHistory`; `isValidMoodHistory` checks it is a map of at most 7 entries whose values are all valid emotions. Nobody else can write it.
 
 ### 6.6 Invite codes and adding friends (`app/(tabs)/friends.js`, `friendService`)
 **User sees:** two buttons, **Share my code** and **Enter a friend's code**, each opening a sheet.
@@ -477,6 +492,7 @@ A grouped list: **Account** (Username, Email, Password), **Help** ("How FeelTok 
   - Deleted accounts from `deletedAccounts` are mixed in, so each row shows Active / Blocked / Deleted (`StatusLabel`).
 - **One user (`/admin/users/[uid]`):**
   - Profile info with the **only** Block / Unblock button (`setUserBlocked`).
+  - The user's **emotion index** (moods of the last 7 days, `EmotionIndex`), read-only.
   - Each of their posts with its comments, every one with Delete (reusing `deletePost` and `deleteComment`).
   - A Danger zone with **Delete account** (`deleteUserAccountAsAdmin`). This removes all their content, picture, username and profile, and writes `deletedAccounts/{uid}`.
   - The login itself stays: the free plan has no server code that could delete another user's login. The page explains how to remove it by hand in the console.
@@ -497,7 +513,7 @@ A grouped list: **Account** (Username, Email, Password), **Help** ("How FeelTok 
 | `(tabs)/index.js` | Home feed ("Your circle") with pull to refresh and empty states |
 | `(tabs)/friends.js` | Share/enter code sheets, friend list with search, Message and Remove |
 | `(tabs)/create-post.js` | New post form (Hi Six, text, mood) |
-| `(tabs)/profile.js` | My profile, mood picker, Edit profile sheet and my posts |
+| `(tabs)/profile.js` | My profile, mood picker, emotion index, Edit profile sheet and my posts |
 | `(tabs)/settings.js` | Account settings, help, log out and delete account sheets |
 | `post/[id].js` | One post, its comments and the pinned comment box |
 | `friend/[uid].js` | A friend's profile and posts; "not friends" state |
@@ -506,7 +522,7 @@ A grouped list: **Account** (Username, Email, Password), **Help** ("How FeelTok 
 | `admin/login.js` | Admin sign-in with the role check |
 | `admin/index.js` | Dashboard: counts and recent posts |
 | `admin/users/index.js` | Users table with search |
-| `admin/users/[uid].js` | One user: block, delete posts/comments, delete account, deleted-account view |
+| `admin/users/[uid].js` | One user: block, emotion index, delete posts/comments, delete account, deleted-account view |
 
 ### `src/config/`
 | File | Purpose |
@@ -559,6 +575,7 @@ A grouped list: **Account** (Username, Email, Password), **Help** ("How FeelTok 
 | `ProfilePicture.js` | Circular picture or a default person icon |
 | `MoodBadge.js` | The tinted mood chip with a colour fade |
 | `MoodPicker.js` | The 6-mood chooser with "Clear mood" |
+| `EmotionIndex.js` | The 7-day mood calendar (emotion index) on the Profile tab and the admin user page |
 | `PostTypePicker.js` | The Hi Six 2×3 grid |
 | `PostTypeTag.js` | The outlined Hi Six tag on posts |
 | `PostItem.js` | One post (header, labels, body, reactions, comment count, delete) |
@@ -582,11 +599,11 @@ A grouped list: **Account** (Username, Email, Password), **Help** ("How FeelTok 
 | `theme/colors.js` | All app colours (paper, ink, line, accent, danger…) |
 | `theme/typography.js` | Fonts (Fraunces, Instrument Sans), the type scale 32/24/20/17/15/13 and text styles |
 | `theme/spacing.js` | Spacing scale, screen padding, corner radius, minimum touch size |
-| `constants/emotions.js` | The 6 emotions: id, emoji, label, strong colour, tint |
+| `constants/emotions.js` | The 6 emotions: id, emoji, label, strong colour, tint; `MOOD_HISTORY_DAYS` (7) |
 | `constants/postTypes.js` | The Hi Six: id, label, Feather icon |
 | `utils/validators.js` | All input checks and limits; invite code generation |
 | `utils/errorMessages.js` | Turns Firebase error codes into friendly messages |
-| `utils/formatTime.js` | Post times ("5 min"), message times ("14:05") and full dates |
+| `utils/formatTime.js` | Post times ("5 min"), message times ("14:05"), full dates, day keys and the last 7 days for the emotion index |
 | `utils/imageHelper.js` | Pick, crop, resize and compress an image to base64 (size is a parameter) |
 | `utils/share.js` | Share sheet on phones, copy on the web |
 | `utils/platform.js` | `IS_WEB`: the one platform check |
@@ -657,6 +674,9 @@ The team used **manual testing** at the end of every task, recorded and tracked 
 | TC-23 | Admin | Non-admin refused | A normal account | 1. Sign in at `/admin/login`. | "This account isn't an admin."; signed out |
 | TC-24 | Admin | Block a user | Admin signed in; B logged in on a phone | 1. Users → B → Block user → confirm. | B is logged out with the blocked message and can't post, comment, react or add friends |
 | TC-25 | Admin | Admin deletes an account | Admin signed in; account B exists with posts | 1. Users → B → Delete account → confirm. 2. B tries to log in on a phone. | B shows as "Deleted" in the table; B's data is gone; B is logged out with "This account was deleted by the FeelTok team." |
+| TC-26 | Emotion index | Today's mood recorded | Logged in | 1. Profile → tap the mood chip → choose "happy". 2. Choose "sad". | The Today box changes to 😢 sad (the last mood of the day counts); the other days are unchanged |
+| TC-27 | Emotion index | History kept across days | A mood was chosen on an earlier day in the last week | 1. Open Profile. | That day shows its mood with the weekday and date; days with no mood show "no mood" |
+| TC-28 | Emotion index | Admin sees the index | Admin signed in; user B has chosen moods | 1. Users → B. | B's emotion index shows the same 7 days as on B's Profile tab |
 
 ### 9.2 Manual testing on devices
 - After every task the team tested it **together on their own phones in Expo Go** (iPhone and Android), and **in a web browser** for the web version and the admin panel.
@@ -702,13 +722,14 @@ The team used **manual testing** at the end of every task, recorded and tracked 
 - **Chat cleanup rule:** either member of a chat may delete its messages (needed for cleanup). A friend could do this outside the app; they could also simply remove the friendship, which deletes the chat.
 - **Very large posts:** a post with more than 499 reactions and comments can't be deleted in one batch.
 - **Pull to refresh** reconnects the live feed; it does not fetch anything a live listener would not already show.
+- **Emotion index:** a day records only a mood the user actively chose that day; a mood kept unchanged from an earlier day does not fill later days. Days use the phone's own time zone, so an admin in another time zone sees the user's days, labelled with the admin's own calendar. Mood history sits on the profile, so like the rest of the profile it is readable by any logged-in user in the rules, though the app only shows it to the owner and admins.
 - **Username changes** update posts and comments in batches after the name swap; if this stops halfway, some old items keep the old name until the change is repeated.
 
 ---
 
 ## 11. Task history
 
-The project plan was prepared by the **Scrum Master**, who divided the MVP into numbered tasks, each with a "done when" condition. The team built one task at a time, tested it together, and approved it before the next task started. Tasks 9A, 9B, 9C, 18 and 19 were added by the team during development.
+The project plan was prepared by the **Scrum Master**, who divided the MVP into numbered tasks, each with a "done when" condition. The team built one task at a time, tested it together, and approved it before the next task started. Tasks 9A, 9B, 9C, 18, 19 and 20 were added by the team during development.
 
 | Task | What was built |
 |---|---|
@@ -734,6 +755,7 @@ The project plan was prepared by the **Scrum Master**, who divided the MVP into 
 | 17 | Final polish: logo on screen titles, admin welcome and recent posts, admin account deletion, full rules review |
 | 18 | Pagination on every list; username search for admins and in the friend list |
 | 19 | One-to-one chat between friends; removing a friend deletes the chat; unit tests removed in favour of manual testing |
+| 20 | Emotion index: a 7-day mood history on the Profile tab and on the admin user page |
 
 **Future: one photo per post.** The code was kept ready for this:
 - `imageHelper` takes the size as a parameter.

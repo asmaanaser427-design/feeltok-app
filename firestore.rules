@@ -41,6 +41,14 @@ service cloud.firestore {
       return mood == null || mood in ['happy', 'sad', 'angry', 'love', 'surprised', 'funny'];
     }
 
+    // Mood history (the emotion index): a map of day keys ("2026-12-03") to one of the 6 emotions,
+    // kept to the last 7 days by the app. At most 7 entries, and every value must be a real emotion.
+    function isValidMoodHistory(history) {
+      return history is map
+        && history.size() <= 7
+        && history.values().hasOnly(['happy', 'sad', 'angry', 'love', 'surprised', 'funny']);
+    }
+
     // ---------- Reaction helpers (Task 11) ----------
     // Where MY reaction on a post lives, and its emotion before and after this write (null = none).
     function myReactionPath(postId) {
@@ -134,14 +142,15 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == uid;
 
       // Editing my own profile, one of two ways (role and blocked can never be changed by the user):
-      // 1) bio, mood and hasPhoto. hasPhoto can only be true if the picture document exists.
+      // 1) bio, mood, moodHistory and hasPhoto. hasPhoto can only be true if the picture document exists.
       // 2) username only: the new name must be claimed for me in usernames/ and the old one
       //    released, in the same transaction.
       allow update: if isOwner(uid) && (
-        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bio', 'mood', 'hasPhoto'])
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bio', 'mood', 'moodHistory', 'hasPhoto'])
           && request.resource.data.bio is string
           && request.resource.data.bio.size() <= 200
           && isValidMood(request.resource.data.mood)
+          && isValidMoodHistory(request.resource.data.get('moodHistory', {}))
           && request.resource.data.hasPhoto is bool
           && (request.resource.data.hasPhoto == false
               || existsAfter(/databases/$(database)/documents/profileImages/$(uid))))

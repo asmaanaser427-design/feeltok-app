@@ -13,6 +13,7 @@ import EmptyMessage from '../../src/components/EmptyMessage';
 import ProfilePicture from '../../src/components/ProfilePicture';
 import MoodBadge from '../../src/components/MoodBadge';
 import MoodPicker from '../../src/components/MoodPicker';
+import EmotionIndex from '../../src/components/EmotionIndex';
 import BottomSheet from '../../src/components/BottomSheet';
 import PostItem from '../../src/components/PostItem';
 import LoadMoreButton from '../../src/components/LoadMoreButton';
@@ -143,6 +144,17 @@ export default function ProfileScreen() {
         <AppButton title="Edit profile" variant="secondary" onPress={handleOpenEdit} />
       </View>
 
+      <View style={[styles.section, styles.indexSection]}>
+        <Text style={styles.sectionTitle} accessibilityRole="header">
+          Emotion index
+        </Text>
+        <Text style={styles.sectionHint}>Your mood over the last 7 days. The last mood you choose each day counts.</Text>
+        <EmotionIndex
+          history={profile.moodHistory}
+          emptyText="No moods yet. Choose how you feel above, and today will fill in."
+        />
+      </View>
+
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>My posts</Text>
         {isPostsLoading ? (
@@ -206,6 +218,8 @@ const styles = StyleSheet.create({
   bioEmpty: { ...TEXT_STYLES.mood, fontSize: TEXT_STYLES.body.fontSize, color: COLORS.inkSoft },
   section: { borderTopWidth: 1, borderTopColor: COLORS.line, paddingTop: SPACING.md },
   sectionTitle: { ...TEXT_STYLES.subheading, color: COLORS.ink },
+  indexSection: { marginBottom: SPACING.lg },
+  sectionHint: { ...TEXT_STYLES.bodySmall, color: COLORS.inkSoft, marginBottom: SPACING.sm },
   photoRow: { flexDirection: 'row', alignItems: 'center', gap: SPACING.md, marginBottom: SPACING.sm },
   photoActions: { flex: 1 },
   note: { ...TEXT_STYLES.bodySmall, color: COLORS.inkSoft },

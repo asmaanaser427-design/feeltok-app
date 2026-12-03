@@ -12,6 +12,9 @@ export const EMOTIONS = [
 
 export const EMOTION_IDS = EMOTIONS.map((emotion) => emotion.id);
 
+// How many days the emotion index (mood history) shows and keeps. Same limit in firestore.rules.
+export const MOOD_HISTORY_DAYS = 7;
+
 // Returns the emotion object for an id, or null if the id is unknown (or null).
 export function getEmotion(emotionId) {
   return EMOTIONS.find((emotion) => emotion.id === emotionId) || null;

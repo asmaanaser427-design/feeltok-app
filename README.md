@@ -91,6 +91,7 @@ FeelTok's look is **"a shared notebook for your close circle"**: warm, calm and 
 
 **Profiles**
 - Profile picture, bio (up to **200 characters**) and current mood.
+- **Emotion index:** a 7-day calendar of your moods on your Profile tab (for example *Mon 😊 happy, Tue 😢 sad*). The last mood you choose each day counts.
 - Your own posts on your Profile tab; your friends' profiles and posts on theirs.
 
 **Chat**
@@ -100,7 +101,7 @@ FeelTok's look is **"a shared notebook for your close circle"**: warm, calm and 
 **Admin panel (web, `/admin`)**
 - **Dashboard:** total users, total posts, blocked users and the most recent posts.
 - **Users:** a searchable table with Active / Blocked / Deleted status.
-- **One user's page:** block or unblock, delete any of their posts or comments, or delete their whole account.
+- **One user's page:** the user's emotion index (moods of the last 7 days); block or unblock, delete any of their posts or comments, or delete their whole account.
 
 ---
 
@@ -115,7 +116,7 @@ These were left out on purpose to keep the MVP small:
 - **Filtering the feed by post type:** the feed stays one simple timeline.
 - **Group chats, message reactions, read receipts and typing indicators:** chat is one-to-one text only.
 - **Notifications:** they would need Cloud Functions, which the free plan doesn't include.
-- **Mood history:** only the current mood is kept.
+- **Mood history beyond 7 days:** the emotion index keeps only the last week.
 - **Replies to comments:** comments are one level only.
 - **Search beyond usernames:** only the admin Users search and the friend-list search exist.
 - **Dark mode, onboarding slides and custom illustrations:** not needed for the MVP.

@@ -1,5 +1,6 @@
 // Admin single-user page (/admin/users/{uid}): the user's profile info and status at the top, the
-// ONLY Block / Unblock button in the panel, and below it each of the user's posts with the comments
+// ONLY Block / Unblock button in the panel, their emotion index (moods of the last 7 days, read-only),
+// and below it each of the user's posts with the comments
 // on that post, each with a Delete button, and a Danger zone to delete the whole account.
 // No editing anywhere. Admins can't block or delete themselves, and can't delete other admins.
 import { useEffect, useState } from 'react';
@@ -12,6 +13,7 @@ import ConfirmDialog from '../../../src/components/ConfirmDialog';
 import ProfilePicture from '../../../src/components/ProfilePicture';
 import StatusLabel from '../../../src/components/StatusLabel';
 import AdminPostItem from '../../../src/components/AdminPostItem';
+import EmotionIndex from '../../../src/components/EmotionIndex';
 import LoadMoreButton from '../../../src/components/LoadMoreButton';
 import { useCurrentUser } from '../../../src/hooks/useCurrentUser';
 import { useUserPosts } from '../../../src/hooks/useUserPosts';
@@ -188,6 +190,9 @@ export default function AdminUserScreen() {
         </View>
       </View>
       <ErrorMessage message={blockError} />
+
+      <Text style={styles.sectionTitle}>Emotion index (last 7 days)</Text>
+      <EmotionIndex history={profile.moodHistory} emptyText="No moods chosen in the last 7 days." />
 
       <Text style={styles.sectionTitle}>Posts</Text>
       {isPostsLoading ? (

@@ -30,6 +30,35 @@ export function formatMessageTime(date, now = new Date()) {
   return date.getFullYear() === now.getFullYear() ? `${dayMonth}, ${clock}` : `${dayMonth} ${date.getFullYear()}, ${clock}`;
 }
 
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+// Turns a date into a day key in the phone's own time zone, e.g. "2026-12-03".
+// Used as the key of each day in a user's mood history (the keys sort by date as plain text).
+export function getDateKey(date = new Date()) {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+// Returns the last `count` days, oldest first and ending today, for the emotion index:
+// [{ key: "2026-12-03", weekday: "Thu", weekdayName: "Thursday", dayNumber: 3, month: "Dec", isToday }].
+export function getRecentDays(count = 7, now = new Date()) {
+  const days = [];
+  for (let back = count - 1; back >= 0; back -= 1) {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - back);
+    days.push({
+      key: getDateKey(date),
+      weekday: WEEKDAYS[date.getDay()],
+      weekdayName: WEEKDAY_NAMES[date.getDay()],
+      dayNumber: date.getDate(),
+      month: MONTHS[date.getMonth()],
+      isToday: back === 0,
+    });
+  }
+  return days;
+}
+
 // Turns a date into a full short date for the admin panel, e.g. "12 Nov 2026".
 // Accepts a Date or a Firestore Timestamp; returns "—" when there is no date.
 export function formatFullDate(date) {
